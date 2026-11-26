@@ -1,0 +1,32 @@
+{
+  "name": "o90",
+  "version": "0.1.0",
+  "description": "Read-only pre-ship and live-drift auditor for Cloudflare Workers and SQLite",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "o90": "dist/cli.js"
+  },
+  "files": [
+    "dist/cli.js",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "bun build bin/o90.ts --target=node --external bun:sqlite --outfile=dist/cli.js && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "prepack": "bun run build"
+  },
+  "devDependencies": {
+    "@babel/parser": "^7.28.0",
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.4.2",
+    "@types/bun": "^1.3.0",
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  }
+}
