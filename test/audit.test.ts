@@ -62,7 +62,7 @@ test("CF-01 redacts a real-looking credential in terminal, JSON, and HTML", () =
   const secret = ["sk", "live", "SUPER", "SECRET", "123456"].join("_");
   const marker = ["SUPER", "SECRET"].join("_");
   const root = fixture({
-    "wrangler.toml": '[vars]\nPAYMENT_API_KEY = "' + secret + '"\nSAMPLE_PASSWORD = "replace-me"\n',
+    "wrangler.toml": '[vars]\nPAYMENT_API_KEY = "' + secret + '"\nSAMPLE_PASSWORD = "replace-me"\nPLAN = "Basic tier"\nAUTH_MODE = "Basic auth"\n',
     "node_modules/sample/wrangler.toml": '[vars]\nSERVICE_SECRET = "never-scanned"\n',
     ".claude/worktrees/example/wrangler.toml": '[vars]\nSERVICE_SECRET = "never-scanned"\n',
   });

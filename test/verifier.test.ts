@@ -135,12 +135,23 @@ test("redacts credential assignments, known multiline excerpts, and authorizatio
     'const source = "clickhouse://:sample-url@example.invalid"',
     String.raw`const escaped = "amqps:\/\/:sample-escaped@example.invalid"`,
     "Authorization: Basic c2FtcGxlOnZhbHVl",
+    "Basic dXNlcjpwYXNz",
     "Authorization: Bearer sample:value:tail",
+    "Authorization: Bearer v1:colon",
     "whsec_sample-violet",
+    "whsec_12345678+abcdef/gh=",
+    "whsec_ab+cd1234567890ef==",
     "sk-ant-sample-indigo",
     "sample-segment",
+    'private SIGNING_KEY: string = "class-field-sample"',
+    'readonly GITHUB_TOKEN: string | undefined = "class-gh-sample"',
+    'constructor(private API_KEY: string = "ctor-param-sample") {}',
   ];
+  const hookFull = "whsec_12345678+abcdef/gh=";
+  redactor.add(hookFull);
   for (const input of secrets) expect(redactor.text(input)).toContain("[REDACTED len=");
-  expect(redactor.text(secrets.join("\n"))).not.toMatch(/sample-backtick|sample-cookie|sample-typed|sample!part|hash:colon|query&tail|sample-url|sample-escaped|c2FtcGxlOnZhbHVl|sample:value:tail|sample-violet|sample-indigo|sample-segment/);
-  expect(redactor.text("MAX_TOKENS=4096\nTOKEN_LIMIT=default\nshort\nreplace-me")).toBe("MAX_TOKENS=4096\nTOKEN_LIMIT=default\nshort\nreplace-me");
+  expect(redactor.text(secrets.join("\n"))).not.toMatch(/sample-backtick|sample-cookie|sample-typed|sample!part|hash:colon|query&tail|sample-url|sample-escaped|c2FtcGxlOnZhbHVl|dXNlcjpwYXNz|sample:value:tail|v1:colon|sample-violet|\+abcdef\/gh=|ab\+cd1234567890ef==|sample-indigo|sample-segment|class-field-sample|class-gh-sample|ctor-param-sample/);
+  expect(redactor.text('HOOK_A = "' + hookFull + '"')).toBe('HOOK_A = "[REDACTED len=' + hookFull.length + ']"');
+  const prose = "MAX_TOKENS=4096\nTOKEN_LIMIT=default\nshort\nreplace-me\n// Basic authentication for Basic tier and Basic plan users";
+  expect(redactor.text(prose)).toBe(prose);
 });
