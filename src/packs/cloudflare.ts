@@ -3,7 +3,7 @@ import { parse as parseJsonc, parseTree, findNodeAtLocation, type ParseError } f
 import { parse as parseToml } from "smol-toml";
 import { asNode, code, configPath, finding, git, lineAt, nodes, parentOf, runProcess, sourcePath, testPath, visit,
   type File, type Finding, type JsNode } from "../core";
-import { isCredentialKey, isPlaceholder, mask, type Redactor } from "../redact";
+import { isCredentialKey, isCredentialValue, isPlaceholder, mask, type Redactor } from "../redact";
 
 type RecordValue = Record<string, unknown>;
 interface Config { file: File; value: RecordValue; directory: string; flavor?: string }
@@ -30,6 +30,7 @@ function locate(config: Config, keys: (string | number)[]): number {
     if (entry) return lineAt(source, entry.offset);
   }
   const lastString = [...keys].reverse().find((value): value is string => typeof value === "string") ?? "";
+  const escaped = lastString.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   let scope = source;
   let start = 0;
   if (keys[0] === "env") {
@@ -39,7 +40,7 @@ function locate(config: Config, keys: (string | number)[]): number {
       scope = source.slice(start);
     }
   }
-  const line = new RegExp("^[ \\t]*(?:['\"]?" + lastString.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "['\"]?\\s*=|\\[\\[?(?:[\\w.-]+\\.)?" + lastString + "\\])", "m").exec(scope);
+  const line = new RegExp("^[ \\t]*(?:['\"]?" + escaped + "['\"]?\\s*=|\\[\\[?(?:[\\w.-]+\\.)?" + escaped + "\\])", "m").exec(scope);
   return line ? lineAt(source, start + line.index) : 1;
 }
 
@@ -70,9 +71,11 @@ export function discoverCloudflare(files: File[], redactor: Redactor) {
   for (const env of environments) {
     const prefix = env.name ? ["env", env.name] : [];
     for (const [key, value] of Object.entries(record(env.value.vars) ?? {})) {
-      if (!isCredentialKey(key) || typeof value !== "string" || isPlaceholder(value)) continue;
+      if (typeof value !== "string" || isPlaceholder(value)) continue;
+      const knownCredential = isCredentialValue(value);
+      if (!isCredentialKey(key) && !knownCredential) continue;
       redactor.add(value);
-      if (testOnly(env.config) && /(?:^|[-_])(?:test|fixture|dummy|fake|example)(?:[-_]|$)/i.test(value) && !/^(?:sk_(?:live|test)_|gh[pousr]_|github_pat_|xox[baprs]-|-----BEGIN)/.test(value)) continue;
+      if (!knownCredential && testOnly(env.config) && /(?:^|[-_])(?:test|fixture|dummy|fake|example)(?:[-_]|$)/i.test(value)) continue;
       const line = locate(env.config, [...prefix, "vars", key]);
       findings.push(finding("CF-01", "P0", env.config.file.path, line, "Credential in Wrangler vars",
         key + " = " + mask(value), "Plaintext Worker variables expose credentials to readers of the configuration and its Git history.",

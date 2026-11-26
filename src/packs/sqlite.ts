@@ -2,12 +2,12 @@ import { asNode, code, finding, git, gitDiff, lineAt, migrationPath, nodes, pare
   type File, type Finding, type GitBase, type JsNode } from "../core";
 
 interface Token { value: string; start: number; end: number; kind: "word" | "string" | "identifier" | "parameter" | "symbol" }
-interface Statement { sql: string; tokens: Token[]; offset: number }
+interface Statement { sql: string; tokens: Token[]; offset: number; triggerBody?: number }
 interface Table { name: string; strict: boolean; integer: string[]; statement: Statement; file: File }
 interface Query { file: File; line: number; sql: string; tokens: Token[] }
 interface Database {
-  exec(sql: string): void;
-  rows(sql: string): Record<string, unknown>[];
+  run(sql: string): void;
+  rows(sql: string, metadata?: boolean): Record<string, unknown>[];
   close(): void;
 }
 
@@ -29,29 +29,64 @@ function tokenize(sql: string): Token[] {
   return tokens;
 }
 
+function keyword(token: Token | undefined): string {
+  return token?.kind === "word" ? token.value.toUpperCase() : "";
+}
+
+function triggerNameIndex(tokens: Token[], start: number): number | undefined {
+  if (keyword(tokens[start]) !== "CREATE") return;
+  let index = start + 1;
+  if (["TEMP", "TEMPORARY"].includes(keyword(tokens[index]))) index++;
+  if (keyword(tokens[index++]) !== "TRIGGER") return;
+  if (keyword(tokens[index]) === "IF" && keyword(tokens[index + 1]) === "NOT"
+    && keyword(tokens[index + 2]) === "EXISTS") index += 3;
+  return index;
+}
+
+function triggerBodyStart(tokens: Token[], start: number): number | undefined {
+  const triggerName = triggerNameIndex(tokens, start);
+  if (triggerName === undefined || !tokens[triggerName]) return;
+  // The trigger name and UPDATE OF columns precede ON. The table name follows it.
+  let index = triggerName + (tokens[triggerName + 1]?.value === "." ? 3 : 1);
+  for (; tokens[index] && tokens[index].value !== ";"; index++) {
+    if (keyword(tokens[index]) === "ON") break;
+  }
+  if (keyword(tokens[index]) !== "ON") return;
+  index += tokens[index + 2]?.value === "." ? 4 : 2;
+  if (keyword(tokens[index]) === "FOR" && keyword(tokens[index + 1]) === "EACH"
+    && keyword(tokens[index + 2]) === "ROW") index += 3;
+  if (keyword(tokens[index]) === "BEGIN") return index;
+  if (keyword(tokens[index]) !== "WHEN") return;
+  let depth = 0;
+  for (index++; tokens[index] && tokens[index].value !== ";"; index++) {
+    if (tokens[index].value === "(") depth++;
+    if (tokens[index].value === ")") depth--;
+    if (depth === 0 && keyword(tokens[index]) === "BEGIN" && tokens[index - 1]?.value !== "."
+      && tokens[index + 1]?.value !== ".") return index;
+  }
+}
+
 function sqlStatements(sql: string): Statement[] {
   const all = tokenize(sql);
   const result: Statement[] = [];
   let start = 0;
-  let depth = 0;
-  let trigger = false;
-  function flush(end: number) {
-    const slice = all.slice(start, end);
-    if (slice.length) result.push({ sql: sql.slice(slice[0].start, slice.at(-1)!.end), tokens: slice, offset: slice[0].start });
-    start = end + 1;
-    depth = 0;
-    trigger = false;
-  }
-  for (const [i, token] of all.entries()) {
-    if (token.kind === "word") {
-      const word = token.value.toUpperCase();
-      if (word === "TRIGGER" && i - start <= 2 && all[start].value.toUpperCase() === "CREATE") trigger = true;
-      if (trigger && (word === "BEGIN" || word === "CASE")) depth++;
-      if (trigger && word === "END") depth--;
+  while (start < all.length) {
+    const body = triggerBodyStart(all, start);
+    let inBody = false;
+    let end = start;
+    for (; end < all.length; end++) {
+      if (end === body) inBody = true;
+      // A trigger's END follows the last step terminator. CASE ends and identifiers occur within steps.
+      if (inBody && keyword(all[end]) === "END" && all[end - 1]?.value === ";") inBody = false;
+      if (!inBody && all[end].value === ";") break;
     }
-    if (token.value === ";" && depth <= 0) flush(i);
+    if (end > start) {
+      const offset = all[start].start;
+      result.push({ sql: sql.slice(offset, all[end - 1].end), tokens: all.slice(start, end), offset,
+        triggerBody: body === undefined ? undefined : body - start });
+    }
+    start = end + 1;
   }
-  flush(all.length);
   return result;
 }
 
@@ -245,14 +280,39 @@ function unbounded(file: File, tree: JsNode, inserts: JsNode[]): Finding[] {
 
 async function memoryDb(): Promise<Database | undefined> {
   try {
+    const settings = ["PRAGMA foreign_keys=OFF", "PRAGMA trusted_schema=OFF", "PRAGMA temp_store=MEMORY"];
     if (process.versions.bun) {
       const { Database } = await import("bun:sqlite");
       const db = new Database(":memory:");
-      return { exec: sql => db.run(sql), rows: sql => db.query(sql).all() as Record<string, unknown>[], close: () => db.close() };
+      for (const sql of settings) db.prepare(sql).run();
+      return { run: sql => db.prepare(sql).run(), rows: sql => db.prepare(sql).all() as Record<string, unknown>[], close: () => db.close() };
     }
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(":memory:", { allowExtension: false, enableForeignKeyConstraints: false });
-    return { exec: sql => db.exec(sql), rows: sql => db.prepare(sql).all(), close: () => db.close() };
+    const { DatabaseSync, constants } = await import("node:sqlite");
+    // Node 22 lacks the authorizer API present on newer supported runtimes.
+    const db = new DatabaseSync(":memory:", { allowExtension: false }) as InstanceType<typeof DatabaseSync> & {
+      setAuthorizer?: (callback: (action: number, arg1: string | null, arg2: string | null, database: string | null) => number) => void;
+    };
+    for (const sql of settings) db.prepare(sql).run();
+    const codes = constants as Record<string, number>;
+    let allowMetadata = false;
+    const access = [codes.SQLITE_READ, codes.SQLITE_INSERT, codes.SQLITE_UPDATE, codes.SQLITE_DELETE];
+    db.setAuthorizer?.((action, arg1, _arg2, database) => {
+      const inMemory = database === "main" || database === "temp";
+      // SQLite uses quick_check internally when ALTER TABLE adds a CHECK constraint.
+      const safePragma = allowMetadata || inMemory && arg1 === "quick_check";
+      if (action === codes.SQLITE_ATTACH || action === codes.SQLITE_DETACH ||
+        action === codes.SQLITE_PRAGMA && !safePragma || access.includes(action) && !inMemory) return codes.SQLITE_DENY;
+      return codes.SQLITE_OK;
+    });
+    return {
+      run: sql => db.prepare(sql).run(),
+      rows(sql, metadata = false) {
+        allowMetadata = metadata;
+        try { return db.prepare(sql).all(); }
+        finally { allowMetadata = false; }
+      },
+      close: () => db.close(),
+    };
   } catch { /* SQLite is unavailable on this runtime. */ }
 }
 
@@ -278,10 +338,38 @@ function ordered(files: File[], root: string, all: File[]): File[] {
 }
 
 function schemaStatement(statement: Statement): boolean {
-  const query = structural(statement.sql);
-  if (/\b(?:load_extension|writefile|readfile|fts3_tokenizer)\s*\(/i.test(query)) return false;
-  if (/^CREATE\s+TABLE\b/i.test(query) && /\bAS\s+(?:WITH|SELECT)\b/i.test(query)) return false;
-  return /^(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)|DROP\s+(?:TABLE|INDEX|VIEW|TRIGGER)|ALTER\s+TABLE)\b/i.test(query);
+  const { tokens, triggerBody } = statement;
+  const words = tokens.map(keyword);
+  const forbidden = /^(?:ATTACH|DETACH|VACUUM|PRAGMA|LOAD_EXTENSION|SAVEPOINT)$/;
+  const sideEffect = /^(?:load_extension|writefile|readfile|fts3_tokenizer)$/i;
+  if (tokens.some((token, index) => forbidden.test(words[index]) ||
+    tokens[index + 1]?.value === "(" && sideEffect.test(name(token.value)))) return false;
+
+  if (triggerNameIndex(tokens, 0) !== undefined) {
+    if (triggerBody === undefined) return false;
+    let nextStep = true;
+    for (let index = triggerBody + 1; index < tokens.length; index++) {
+      if (nextStep) {
+        if (words[index] === "END") return index > triggerBody + 1 && index === tokens.length - 1;
+        if (!/^(?:SELECT|INSERT|UPDATE|DELETE)$/.test(words[index])) return false;
+      }
+      nextStep = tokens[index].value === ";";
+    }
+    return false;
+  }
+
+  if (tokens.some(token => token.value === ";")) return false;
+  if (words[0] === "CREATE" && words[1] === "TABLE") {
+    const definition = tokens.findIndex(token => token.value === "(");
+    return definition >= 0 && !words.slice(0, definition).includes("AS");
+  }
+  const prefix = words.slice(0, 3).join(" ");
+  if (prefix === "CREATE VIRTUAL TABLE") {
+    const table = words.slice(3, 6).join(" ") === "IF NOT EXISTS" ? 6 : 3;
+    const using = table + (tokens[table + 1]?.value === "." ? 3 : 1);
+    return words[using] === "USING" && words[using + 1] === "FTS5" && tokens[using + 2]?.value === "(";
+  }
+  return /^(?:CREATE (?:UNIQUE INDEX|INDEX|VIEW)|DROP (?:TABLE|INDEX|VIEW|TRIGGER)|ALTER TABLE)\b/.test(prefix);
 }
 
 function queryPlanInput(query: Query): string {
@@ -306,9 +394,9 @@ function planFindings(db: Database, query: Query): Finding[] {
     const scan = /^SCAN\s+(?:TABLE\s+)?([\w$]+)$/i.exec(String(row.detail));
     if (!scan) continue;
     const table = alias.get(name(scan[1])) ?? name(scan[1]);
-    const indexes = db.rows("PRAGMA index_list(" + identifier(table) + ")");
+    const indexes = db.rows("PRAGMA index_list(" + identifier(table) + ")", true);
     if (!large.test(table) && !indexes.length) continue;
-    const fields = db.rows("PRAGMA table_info(" + identifier(table) + ")");
+    const fields = db.rows("PRAGMA table_info(" + identifier(table) + ")", true);
     const hasFilter = fields.some(field => {
       const col = regexEscape(String(field.name));
       const qualifier = "[:\\w.\"]";
@@ -378,14 +466,13 @@ export async function scanSqlite(root: string, files: File[], ast: Map<string, J
       break;
     }
     try {
-      db.exec("PRAGMA foreign_keys=OFF; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;");
       let failures = 0;
       let triggerFailures = 0;
       for (const migration of schema) for (const statement of migration.statements) {
         if (!schemaStatement(statement)) continue;
-        try { db.exec(statement.sql); }
+        try { db.run(statement.sql); }
         catch {
-          if (/^CREATE\s+TRIGGER\b/i.test(structural(statement.sql))) triggerFailures++;
+          if (statement.triggerBody !== undefined) triggerFailures++;
           else failures++;
         }
       }

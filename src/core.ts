@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join, relative, sep } from "node:path";
 import { parse } from "@babel/parser";
+import type { Redactor } from "./redact";
 
 export type Severity = "P0" | "P1" | "P2";
 export interface Finding {
@@ -87,6 +88,15 @@ export function inspectCommand(file: string, line: number): string {
 export function finding(ruleId: string, severity: Severity, file: string, line: number, title: string,
   evidence: string, whyItMatters: string, fix: string, verifyCommand = inspectCommand(file, line)): Finding {
   return { id: [ruleId, file, line].join(":"), ruleId, severity, title, file, line, evidence, whyItMatters, fix, verifyCommand };
+}
+
+export function redactFinding(item: Finding, redactor: Redactor): Finding {
+  const file = redactor.text(item.file);
+  return {
+    ...item, file, id: redactor.text(item.id), title: redactor.text(item.title),
+    evidence: redactor.text(item.evidence), whyItMatters: redactor.text(item.whyItMatters), fix: redactor.text(item.fix),
+    verifyCommand: file === item.file && !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(file) ? item.verifyCommand : "",
+  };
 }
 
 function absolutePath(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

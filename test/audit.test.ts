@@ -1,14 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { Report } from "../src/report";
 
 const temporary: string[] = [];
 const cli = join(import.meta.dir, "../bin/o90.ts");
 
 function fixture(files: Record<string, string> = {}): string {
-  const root = mkdtempSync(join(import.meta.dir, "../.test-"));
+  const root = realpathSync(mkdtempSync(join(import.meta.dir, "../.test-")));
   temporary.push(root);
   for (const [path, text] of Object.entries(files)) write(root, path, text);
   return root;
@@ -106,6 +106,24 @@ bucket_name = "shared-r2"
   const checks = rule(audit(root), "CF-02");
   expect(checks).toHaveLength(3);
   expect(checks.every(item => item.file === "wrangler.staging.toml")).toBe(true);
+});
+
+test("CF-01 locates a quoted bracket key and recognizes credentials by value", () => {
+  const root = fixture({
+    "wrangler.toml": [
+      '[vars]',
+      '"TOKEN[" = "sample-violet"',
+      'ENDPOINT = "nats://:sample-amber@example.invalid"',
+      'PAYLOAD = "whsec_sample-forest"',
+      'MAX_TOKENS = "4096"',
+      'TOKEN_COUNT = "active"',
+      'TOKEN_LIMIT = "default"',
+      'PUBLIC_URL = "https://example.invalid"',
+    ].join("\n"),
+  });
+  const report = audit(root);
+  expect(rule(report, "CF-01").map(item => item.line)).toEqual([2, 3, 4]);
+  expect(JSON.stringify(report)).not.toMatch(/sample-(?:violet|amber|forest)/);
 });
 
 test("CF-03 distinguishes missing bindings, documented secrets, and guarded comparisons", () => {
@@ -241,6 +259,61 @@ test("SQL-04 runs a real SQLite planner and catches column transforms", () => {
   expect(rule(audit(root), "SQL-04").map(item => item.line)).toEqual([4, 5]);
 });
 
+test("SQLite replays triggers with keyword identifiers and CASE expressions", () => {
+  const root = fixture({
+    "migrations/0001.sql": `
+      CREATE TABLE begin (begin INTEGER, end INTEGER);
+      CREATE TRIGGER IF NOT EXISTS begin BEFORE UPDATE OF end, begin ON begin
+        WHEN NEW.end < 0 BEGIN
+        SELECT CASE WHEN OLD.end = 0 THEN NEW.begin ELSE 0 END;
+        SELECT RAISE(ABORT, 'outside range');
+      END;
+      CREATE TRIGGER end BEFORE UPDATE ON begin WHEN NEW.begin = 0 BEGIN
+        SELECT 'quoted END; ATTACH';
+        SELECT NEW.end;
+        SELECT NEW.begin + OLD.begin;
+      END;
+      CREATE TRIGGER nested BEFORE UPDATE ON begin
+        WHEN EXISTS(SELECT begin FROM begin) AND NEW.begin < 0 BEGIN
+        SELECT RAISE(ABORT, 'outside range');
+      END;
+      DROP TRIGGER nested;
+      CREATE TABLE events (n INTEGER CHECK (n >= 0));
+    `,
+    "src/queries.ts": 'export const scanned = "SELECT * FROM events WHERE n >= ?";',
+  });
+  const report = audit(root);
+  expect(rule(report, "SQL-02").map(item => item.evidence.split(" ")[0])).toEqual(["begin.end", "events.n"]);
+  expect(rule(report, "SQL-04")).toHaveLength(1);
+  expect(report.notes).not.toContainEqual(expect.stringContaining("could not be replayed"));
+});
+
+test("SQLite replays FTS5 and skips unsupported schema statements", () => {
+  const root = fixture({
+    "migrations/0001.sql": `
+      ATTACH ':memory:' AS sample;
+      CREATE VIRTUAL TABLE IF NOT EXISTS events_search USING fts5(body);
+      CREATE TABLE events_from_values AS VALUES (1);
+      CREATE TABLE events (n INTEGER);
+      ALTER TABLE events ADD COLUMN grade INTEGER CHECK (grade >= 0);
+      CREATE TRIGGER ignored AFTER INSERT ON events BEGIN
+        ATTACH ':memory:' AS secondary;
+      END;
+      CREATE TRIGGER unsupported AFTER INSERT ON events BEGIN
+        REPLACE INTO events(n) VALUES (1);
+      END;
+    `,
+    "src/queries.ts": [
+      'export const scanned = "SELECT * FROM events_search_content WHERE c0 = ?";',
+      'export const unattached = "SELECT * FROM sample.events WHERE n >= ?";',
+      'export const fromValues = "SELECT * FROM events_from_values WHERE column1 >= ?";',
+    ].join("\n"),
+  });
+  const report = audit(root);
+  expect(rule(report, "SQL-04").map(item => item.line)).toEqual([1]);
+  expect(report.notes).not.toContainEqual(expect.stringContaining("could not be replayed"));
+});
+
 test("TST-01 counts mocked seam files and recognizes actual integration fixtures", () => {
   const root = fixture({
     "src/clock.test.ts": 'vi.mock("date-library");',
@@ -320,4 +393,74 @@ test("report paths and failure thresholds do not write to the audited root", () 
   expect(run(root, ["--fast", "--report-dir", reportDir, "--fail-on", "p2"]).status).toBe(1);
   expect(existsSync(join(root, ".o90"))).toBe(false);
   expect(existsSync(join(reportDir, "report.html"))).toBe(true);
+});
+
+test("HTML refuses symlinks in default and explicit output paths", () => {
+  const root = fixture();
+  const outside = fixture({ "original.html": "original" });
+  symlinkSync(outside, join(root, ".o90"), "dir");
+  symlinkSync(root, join(outside, "alias"), "dir");
+  expect(audit(root, ["--html"]).notes).toContainEqual(expect.stringContaining("symlink"));
+  expect(audit(root, ["--html", join(root, ".o90", "nested", "report.html")]).notes)
+    .toContainEqual(expect.stringContaining("symlink"));
+  expect(audit(root, ["--html", join(outside, "alias", ".o90", "report.html")]).notes)
+    .toContainEqual(expect.stringContaining("symlink"));
+  const alternateCase = join(dirname(root), basename(root).toUpperCase());
+  if (existsSync(alternateCase)) {
+    expect(audit(root, ["--html", join(alternateCase, ".o90", "report.html")]).notes)
+      .toContainEqual(expect.stringContaining("symlink"));
+  }
+  expect(existsSync(join(outside, "nested"))).toBe(false);
+  expect(existsSync(join(outside, "report.html"))).toBe(false);
+  rmSync(join(root, ".o90"));
+  mkdirSync(join(root, ".o90"));
+  symlinkSync(join(outside, "original.html"), join(root, ".o90", "report.html"));
+  expect(audit(root, ["--html"]).notes).toContainEqual(expect.stringContaining("symlink"));
+  expect(readFileSync(join(outside, "original.html"), "utf8")).toBe("original");
+  expect(realpathSync(join(root, ".o90", "report.html"))).toBe(join(outside, "original.html"));
+});
+
+test("verification commands preserve quoted paths and omit unsafe file arguments", () => {
+  const quoted = "workers/it's.ts";
+  const secretPath = "workers/sample-indigo.ts";
+  const controlPath = "workers/tab\tname.ts";
+  const handler = "export const outbound = () => fetch('https://example.invalid');";
+  const root = fixture({
+    [quoted]: handler,
+    [secretPath]: handler,
+    [controlPath]: handler,
+    "wrangler.json": JSON.stringify({ vars: { TOKEN: "sample-indigo", LEGACY_SECRET: "it'\\''s" } }),
+  });
+  const items = rule(audit(root), "PLT-02");
+  const command = items.find(item => item.file === quoted)!.verifyCommand;
+  expect(command).toBe("sed -n '1p' './workers/it'\\''s.ts'");
+  expect(spawnSync("/bin/sh", ["-c", command], { cwd: root, encoding: "utf8" }).stdout.trim()).toBe(handler);
+  for (const file of ["workers/[REDACTED len=13].ts", controlPath]) {
+    expect(items.find(item => item.file === file)?.verifyCommand).toBe("");
+  }
+});
+
+test("verifier passes only allowlisted environment and disables non-text features", () => {
+  const root = fixture({
+    "tools/codex": `#!/bin/sh
+test "$CODEX_HOME" = sample-config || exit 1
+test "$NO_COLOR" = 1 || exit 1
+test "${"$"}{O90_SAMPLE_PRIVATE+x}" != x || exit 1
+test "${"$"}{CLOUDFLARE_API_TOKEN+x}" != x || exit 1
+test "${"$"}{SSL_CERT_FILE+x}" != x || exit 1
+args=" $* "
+for feature in view_image multi_agent multi_agent_v2 code_mode_host image_generation goals plugins apps hooks browser_use computer_use memories shell_tool skill_search; do
+  case "$args" in *" --disable $feature "*) ;; *) exit 1 ;; esac
+done
+/bin/cat >/dev/null
+echo '{"findings":[]}'
+`,
+  });
+  chmodSync(join(root, "tools/codex"), 0o700);
+  const result = run(root, ["--provider", "codex", "--json", "--no-html"], {
+    ...process.env, PATH: join(root, "tools"), CODEX_HOME: "sample-config", NO_COLOR: "0",
+    O90_SAMPLE_PRIVATE: "sample-private", CLOUDFLARE_API_TOKEN: "sample-token", SSL_CERT_FILE: "sample-cert",
+  });
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).provider).toBe("codex");
 });

@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { inspectCommand, readProject } from "../src/core";
+import { getBase, inspectCommand, readProject } from "../src/core";
 import { Redactor } from "../src/redact";
 import { buildContext, parseVerifier, providerOrder, qualityGate } from "../src/verifier";
 
@@ -91,4 +92,55 @@ test("verifier context includes relevant lines beyond the beginning of a file", 
   expect(bundle.includes("221 | export const save")).toBe(true);
   expect(included.get(candidate.file)?.has(221)).toBe(true);
   expect(qualityGate(cwd, [location], included)).toHaveLength(1);
+});
+
+test("verifier diff maps full-file redaction onto middle-line edits", () => {
+  const cwd = setup();
+  const config = [
+    "[vars]", '"SIGNING_KEY" = """', "toml-start-sample", "line-one",
+    "line-two", "toml-middle-before", "line-three", "line-four", 'toml-end-sample"""',
+    'PAYLOAD = "whsec_previous-sample"',
+  ].join("\n") + "\n";
+  const source = [
+    "const sample = `-----BEGIN PRIVATE KEY-----",
+    "pem-start-sample", "line-one", "line-two", "pem-middle-before",
+    "line-three", "line-four", "pem-end-sample", "-----END PRIVATE KEY-----`;",
+    "export const count = 1;",
+  ].join("\n") + "\n";
+  writeFileSync(join(cwd, "wrangler.toml"), config);
+  writeFileSync(join(cwd, candidate.file), source);
+  for (const args of [["init", "-b", "main"], ["add", "."], ["-c", "user.name=Sample", "-c", "user.email=sample@example.invalid", "commit", "-m", "test: add sample"]]) {
+    expect(spawnSync("git", args, { cwd, stdio: "ignore" }).status).toBe(0);
+  }
+  writeFileSync(join(cwd, "wrangler.toml"), config.replace("toml-middle-before", "toml-middle-after")
+    .replace("whsec_previous-sample", "whsec_current-sample"));
+  writeFileSync(join(cwd, candidate.file), source.replace("pem-middle-before", "pem-middle-after").replace("count = 1", "count = 2"));
+  const base = getBase(cwd, "HEAD");
+  expect(base).toBeDefined();
+  const { bundle } = buildContext(cwd, readProject(cwd), base, [], new Redactor());
+  expect(bundle).toContain("@@ -");
+  expect(bundle).toContain("+export const count = 2;");
+  expect(bundle).toContain("10 | export const count = 2;");
+  expect(bundle).not.toMatch(/(?:pem|toml)-middle-(?:before|after)|whsec_(?:previous|current)-sample/);
+});
+
+test("redacts credential assignments, known multiline excerpts, and authorization values", () => {
+  const redactor = new Redactor();
+  redactor.add("  sample-segment  \n\nshort\nreplace-me");
+  const secrets = [
+    '"SIGNING_KEY": `sample-backtick`',
+    "'COOKIE_SECRET': 'sample-cookie'",
+    'const API_TOKEN: string = "sample-typed"',
+    "PASSWD=sample!part#hash:colon?query&tail",
+    'const source = "clickhouse://:sample-url@example.invalid"',
+    String.raw`const escaped = "amqps:\/\/:sample-escaped@example.invalid"`,
+    "Authorization: Basic c2FtcGxlOnZhbHVl",
+    "Authorization: Bearer sample:value:tail",
+    "whsec_sample-violet",
+    "sk-ant-sample-indigo",
+    "sample-segment",
+  ];
+  for (const input of secrets) expect(redactor.text(input)).toContain("[REDACTED len=");
+  expect(redactor.text(secrets.join("\n"))).not.toMatch(/sample-backtick|sample-cookie|sample-typed|sample!part|hash:colon|query&tail|sample-url|sample-escaped|c2FtcGxlOnZhbHVl|sample:value:tail|sample-violet|sample-indigo|sample-segment/);
+  expect(redactor.text("MAX_TOKENS=4096\nTOKEN_LIMIT=default\nshort\nreplace-me")).toBe("MAX_TOKENS=4096\nTOKEN_LIMIT=default\nshort\nreplace-me");
 });

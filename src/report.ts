@@ -1,5 +1,5 @@
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, parse, relative, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Finding, Severity } from "./core";
 
@@ -66,11 +66,69 @@ ${report.notes.length ? "<section><h2>Coverage notes</h2><ul>" + report.notes.ma
 </main></body></html>\n`;
 }
 
-export function writeHtml(path: string, report: Report) {
+export class UnsafeHtmlPath extends Error {}
+
+function inside(root: string, path: string): boolean {
+  const delta = relative(root, path);
+  return !isAbsolute(delta) && delta !== ".." && !delta.startsWith(".." + sep);
+}
+
+function entry(path: string) {
+  try { return lstatSync(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function validateHtmlPath(root: string, path: string) {
+  const realRoot = realpathSync(root);
+  const rootStat = lstatSync(root, { bigint: true });
+  if (rootStat.isSymbolicLink() || realRoot !== root) throw new UnsafeHtmlPath("HTML report refused a symlink at the audit root.");
+  if (!inside(root, path)) {
+    // Explicit external paths are supported. Refuse a path alias that leads back into the audit root.
+    let prefix = parse(path).root;
+    for (const part of relative(prefix, dirname(path)).split(sep)) {
+      prefix = join(prefix, part);
+      const stat = entry(prefix);
+      if (!stat) break;
+      let resolved = realpathSync(prefix);
+      for (;;) {
+        const actual = statSync(resolved, { bigint: true });
+        if (inside(realRoot, resolved) || actual.dev === rootStat.dev && actual.ino === rootStat.ino) {
+          throw new UnsafeHtmlPath("HTML report refused a symlink or alias into the audit root.");
+        }
+        const ancestor = dirname(resolved);
+        if (!stat.isSymbolicLink() || ancestor === resolved) break;
+        resolved = ancestor;
+      }
+    }
+    return;
+  }
+  if (path === root) throw new Error("Invalid report file.");
+  const parts = relative(root, path).split(sep);
+  let parent = root;
+  for (const [index, part] of parts.entries()) {
+    const component = join(parent, part);
+    const stat = entry(component);
+    if (!stat) break;
+    if (stat.isSymbolicLink()) throw new UnsafeHtmlPath("HTML report refused a symlink in the output path.");
+    if (index === parts.length - 1) {
+      if (!stat.isFile()) throw new Error("Invalid report file.");
+      break;
+    }
+    if (!stat.isDirectory()) throw new Error("Invalid report directory.");
+    parent = component;
+  }
+  if (!inside(realRoot, realpathSync(parent))) throw new UnsafeHtmlPath("HTML report output path escaped the audit root.");
+}
+
+export function writeHtml(root: string, path: string, report: Report) {
   const parent = dirname(path);
+  validateHtmlPath(root, path);
+  mkdirSync(parent, { recursive: true });
+  validateHtmlPath(root, path);
   const temporary = join(parent, ".o90-" + randomUUID() + ".tmp");
   try {
-    mkdirSync(parent, { recursive: true });
     writeFileSync(temporary, html(report), { mode: 0o600, flag: "wx" });
     renameSync(temporary, path);
   } finally { rmSync(temporary, { force: true }); }

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { getBase, parseSource, readProject, sourcePath, type Finding, type JsNode, type Severity } from "../src/core";
+import { getBase, parseSource, readProject, redactFinding, sourcePath, type Finding, type JsNode, type Severity } from "../src/core";
 import { scanCloudflare } from "../src/packs/cloudflare";
 import { scanSqlite } from "../src/packs/sqlite";
 import { scanTestHonesty } from "../src/packs/test-honesty";
 import { scanPlatform } from "../src/packs/platform";
 import { Redactor } from "../src/redact";
-import { terminal, writeHtml, type Report } from "../src/report";
+import { terminal, UnsafeHtmlPath, writeHtml, type Report } from "../src/report";
 import { verify, type Provider } from "../src/verifier";
 
 const version = "0.1.0";
@@ -138,15 +138,9 @@ async function main(args: string[]) {
   const cf = await scanCloudflare(root, files, ast, redactor, options.live);
   const sql = await scanSqlite(root, files, ast, cf.hasD1, base);
   const stageOne = sorted([...cf.findings, ...sql.findings, ...scanTestHonesty(root, files, ast, base), ...scanPlatform(files, ast, cf.workerFiles)]);
-  const verifier = await verify(root, options.fast ? "none" : options.provider, files, base, stageOne, redactor,
-    options.reportDir && options.html ? resolve(options.reportDir) : undefined);
+  const verifier = await verify(root, options.fast ? "none" : options.provider, files, base, stageOne, redactor);
   // Redact individual fields before serializing or HTML-escaping them.
-  const findings = sorted([...stageOne, ...verifier.findings]).map(item => ({
-    ...item,
-    id: redactor.text(item.id), title: redactor.text(item.title), file: redactor.text(item.file),
-    evidence: redactor.text(item.evidence), whyItMatters: redactor.text(item.whyItMatters), fix: redactor.text(item.fix),
-    verifyCommand: redactor.text(item.verifyCommand),
-  }));
+  const findings = sorted([...stageOne, ...verifier.findings]).map(item => redactFinding(item, redactor));
   const counts = { P0: 0, P1: 0, P2: 0 };
   for (const item of findings) counts[item.severity]++;
   const report: Report = {
@@ -154,17 +148,19 @@ async function main(args: string[]) {
     live: options.live, provider: verifier.provider, counts, findings,
     notes: [...new Set([...cf.notes, ...sql.notes, ...verifier.notes].map(note => redactor.text(note)))].sort(),
   };
+  let writtenPath: string | undefined;
   if (options.html) {
     const path = options.htmlPath ? resolve(options.htmlPath)
       : options.reportDir ? resolve(options.reportDir, "report.html") : join(root, ".o90", "report.html");
-    try { writeHtml(path, report); }
-    catch { report.notes.push("HTML report could not be written to the selected location."); }
+    try {
+      writeHtml(root, path, report);
+      writtenPath = path;
+    } catch (error) {
+      report.notes.push(error instanceof UnsafeHtmlPath ? error.message : "HTML report could not be written to the selected location.");
+    }
   }
   process.stdout.write(options.json ? JSON.stringify(report, null, 2) + "\n" : terminal(report));
-  if (!options.json && options.html && !report.notes.includes("HTML report could not be written to the selected location.")) {
-    process.stdout.write("Report: " + redactor.text(options.htmlPath ? resolve(options.htmlPath)
-      : options.reportDir ? resolve(options.reportDir, "report.html") : join(root, ".o90", "report.html")) + "\n");
-  }
+  if (!options.json && writtenPath) process.stdout.write("Report: " + redactor.text(writtenPath) + "\n");
   const cutoff = options.failOn === "never" ? -1 : ordering[options.failOn.toUpperCase() as Severity];
   if (findings.some(item => ordering[item.severity] <= cutoff)) process.exitCode = 1;
 }
