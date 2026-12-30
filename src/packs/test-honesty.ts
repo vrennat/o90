@@ -1,4 +1,4 @@
-import { asNode, code, finding, git, gitDiff, lineAt, sensitivePath, shellQuote, sourcePath, testPath, visit,
+import { asNode, code, finding, git, gitDiff, lineAt, movedFiles, sensitivePath, shellQuote, sourcePath, testPath, visit,
   type File, type Finding, type GitBase, type JsNode } from "../core";
 
 const seams = /(?:^|[\/._-])(?:db|store|sqlite|repositor(?:y|ies)|d1|storage)(?:[\/._-]|$)/i;
@@ -26,19 +26,32 @@ function exported(content: string): string[] {
   return [...names];
 }
 
+const routePath = /(?:^|\/)((?:routes|pages|app\/api)\/.*)$/i;
+
+/** A move keeps its capability when a test stays the same test and a route keeps its address. */
+function keepsRole(from: string, to: string): boolean {
+  const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+  const extension = (path: string) => /\.[^./]+$/.exec(path)?.[0];
+  if (testPath.test(from) || testPath.test(to)) return testPath.test(from) && testPath.test(to) && fileName(from) === fileName(to);
+  return extension(from) === extension(to) && routePath.exec(from)?.[1] === routePath.exec(to)?.[1];
+}
+
 function deletionInventory(root: string, files: File[], base?: GitBase): Finding[] {
   if (!base) return [];
   const stat = gitDiff(root, base.comparison, ["--numstat", "-z"]);
   if (!stat) return [];
+  const moved = movedFiles(root, base.comparison);
   const rows = stat.split("\0").flatMap(entry => {
     const row = /^(\d+)\t(\d+)\t([\s\S]+)$/.exec(entry);
     if (!row || !codePath.test(row[3]) || lockfile.test(row[3]) || sensitivePath(row[3])) return [];
+    const destination = moved.get(row[3]);
+    if (destination && keepsRole(row[3], destination)) return [];
     return [{ deleted: Number(row[2]), path: row[3] }];
   }).filter(row => row.deleted > 0);
   const total = rows.reduce((sum, row) => sum + row.deleted, 0);
   if (total <= 100) return [];
   const removed = new Set((gitDiff(root, base.comparison, ["--name-only", "-z", "--diff-filter=D"]) ?? "").split("\0"));
-  const routes = rows.filter(row => removed.has(row.path) && /(?:^|\/)(?:routes|pages|app\/api)\//i.test(row.path) && !testPath.test(row.path)).map(row => row.path);
+  const routes = rows.filter(row => removed.has(row.path) && routePath.test(row.path) && !testPath.test(row.path)).map(row => row.path);
   const tests = rows.filter(row => removed.has(row.path) && testPath.test(row.path)).map(row => row.path);
   const current = new Map(files.map(file => [file.path, file.text]));
   const symbols: string[] = [];

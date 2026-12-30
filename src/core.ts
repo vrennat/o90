@@ -133,6 +133,15 @@ export function gitDiff(root: string, comparison: string, args: string[]): strin
   return git(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative", "--no-color", ...args, comparison, "--", "."]);
 }
 
+/** Files whose exact contents now live at another path, as old path to new path. */
+export function movedFiles(root: string, comparison: string): Map<string, string> {
+  // Git's last rename option wins. 100% pairs only byte-identical files, one to one.
+  const fields = (gitDiff(root, comparison, ["--find-renames=100%", "--name-status", "-z", "--diff-filter=R"]) ?? "").split("\0");
+  const moved = new Map<string, string>();
+  for (let i = 0; i + 2 < fields.length; i += 3) if (fields[i] === "R100") moved.set(fields[i + 1], fields[i + 2]);
+  return moved;
+}
+
 export function parentOf(path: string): string {
   return path.slice(0, Math.max(0, path.length - basename(path).length - 1));
 }

@@ -1,4 +1,4 @@
-import { asNode, code, finding, git, gitDiff, lineAt, migrationPath, nodes, parentOf, shellQuote, testPath, visit,
+import { asNode, code, finding, git, gitDiff, lineAt, migrationPath, movedFiles, nodes, parentOf, shellQuote, testPath, visit,
   type File, type Finding, type GitBase, type JsNode } from "../core";
 
 interface Token { value: string; start: number; end: number; kind: "word" | "string" | "identifier" | "parameter" | "symbol" }
@@ -214,11 +214,50 @@ function affinityFindings(schema: { file: File; statements: Statement[] }[]): Fi
   return result;
 }
 
+function migrationHome(path: string): { directory: string; name: string } | undefined {
+  const match = /^((?:.*\/)?(?:migrations|drizzle))\/(.*\.sql)$/i.exec(path);
+  return match ? { directory: match[1], name: match[2] } : undefined;
+}
+
+/**
+ * Migrations are applied by name and order, so only a whole directory moving
+ * unchanged to a new location keeps history. A partial move, a new file name,
+ * or a move into another history still counts as a change.
+ */
+function relocated(root: string, base: GitBase, comparison: string): Set<string> {
+  const homes = new Map<string, Map<string, string | undefined>>();
+  const tracked = (git(root, ["ls-tree", "-r", "-z", "--name-only", base.comparison, "--", "."]) ?? "").split("\0");
+  const moved = movedFiles(root, comparison);
+  for (const path of tracked) {
+    const from = migrationHome(path);
+    if (!from) continue;
+    const to = migrationHome(moved.get(path) ?? "");
+    const targets = homes.get(from.directory) ?? new Map<string, string | undefined>();
+    targets.set(path, to?.name === from.name ? to.directory : undefined);
+    homes.set(from.directory, targets);
+  }
+  const result = new Set<string>();
+  const claims = [...homes.values()].map(targets => new Set(targets.values()));
+  for (const targets of homes.values()) {
+    const destinations = new Set(targets.values());
+    const [destination] = destinations;
+    if (destinations.size !== 1 || !destination || homes.has(destination)) continue;
+    if (claims.filter(claim => claim.has(destination)).length > 1) continue;
+    for (const path of targets.keys()) result.add(path);
+  }
+  return result;
+}
+
 function historical(root: string, base?: GitBase): Finding[] {
   if (!base) return [];
-  const change = (comparison: string) => (gitDiff(root, comparison, ["--name-only", "-z", "--diff-filter=MDT"]) ?? "").split("\0");
-  const committed = git(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative", "--name-only", "-z", "--diff-filter=MDT", base.comparison + "...HEAD", "--", "."])?.split("\0") ?? [];
-  const files = [...new Set([...committed, ...change(base.comparison)])].filter(file => migrationPath.test(file));
+  // Check the commits and the working tree separately: neither may hide a change in the other.
+  const change = (comparison: string) => {
+    const files = (gitDiff(root, comparison, ["--name-only", "-z", "--diff-filter=MDT"]) ?? "").split("\0").filter(file => migrationPath.test(file));
+    if (!files.length) return files;
+    const kept = relocated(root, base, comparison);
+    return files.filter(file => !kept.has(file));
+  };
+  const files = [...new Set([...change(base.comparison + "...HEAD"), ...change(base.comparison)])];
   return files.filter(file => git(root, ["cat-file", "-t", base.commit + ":./" + file])?.trim() === "blob").map(file =>
     finding("SQL-01", "P0", file, 1, "Historical migration was changed",
       "This migration already exists in " + base.ref + " and has a committed or working-tree change.",

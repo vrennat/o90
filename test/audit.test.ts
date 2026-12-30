@@ -197,6 +197,36 @@ test("SQL-01 catches committed modifications and working-tree deletions of histo
   expect(items.map(item => item.file)).toEqual(["drizzle/0001.sql", "migrations/0001.sql"]);
 });
 
+test("SQL-01 accepts only a whole migration history moved unchanged", () => {
+  const first = "CREATE TABLE sample (id INTEGER);";
+  const second = "CREATE INDEX sample_id ON sample(id);";
+  const moves = (change: (root: string) => void, uncommitted?: (root: string) => void) => {
+    const root = fixture({ "apps/old/migrations/0001.sql": first, "apps/old/migrations/0002.sql": second,
+      "apps/other/migrations/0001.sql": "CREATE TABLE other (id INTEGER);" });
+    repo(root);
+    command(root, "checkout", "-b", "feature");
+    change(root);
+    commit(root);
+    uncommitted?.(root);
+    return rule(audit(root, ["--base", "main"]), "SQL-01").map(item => item.file);
+  };
+  const move = (root: string, from: string, to: string) => {
+    write(root, to, readFileSync(join(root, from), "utf8"));
+    rmSync(join(root, from));
+  };
+  const old = ["apps/old/migrations/0001.sql", "apps/old/migrations/0002.sql"];
+  const whole = (root: string) => { for (const path of old) move(root, path, path.replace("old", "new")); };
+  expect(moves(root => { whole(root); write(root, "apps/new/migrations/0003.sql", "SELECT 1;"); })).toEqual([]);
+  // Edited in the same commit, or afterwards in the working tree.
+  expect(moves(root => { whole(root); write(root, "apps/new/migrations/0002.sql", second + " SELECT 1;"); })).toEqual(old);
+  expect(moves(whole, root => write(root, "apps/new/migrations/0002.sql", "SELECT 1;"))).toEqual(old);
+  // A partial move, a new name, an archive folder, and a move into another history.
+  expect(moves(root => move(root, old[0], "apps/new/migrations/0001.sql"))).toEqual([old[0]]);
+  expect(moves(root => move(root, old[0], "apps/old/migrations/0003.sql"))).toEqual([old[0]]);
+  expect(moves(root => { for (const path of old) move(root, path, path.replace("migrations", "archive")); })).toEqual(old);
+  expect(moves(root => { move(root, old[0], "apps/other/migrations/0008.sql"); move(root, old[1], "apps/other/migrations/0002.sql"); })).toEqual(old);
+});
+
 test("SQL-02 flags integer affinity in range checks and conditional triggers", () => {
   const root = fixture({
     "migrations/0001.sql": `
@@ -357,6 +387,30 @@ test("TST-03 inventories only meaningful large code deletions", () => {
   for (const part of ["src/routes/game/+server.ts", "src/engine.test.ts", "src/public.ts#obsolete"]) {
     expect(items[0].evidence.includes(part)).toBe(true);
   }
+});
+
+test("TST-03 ignores exact moves that keep their role", () => {
+  const padding = "// Implementation line\n".repeat(103);
+  const contents = {
+    "apps/old/src/routes/game/+server.ts": "export function POST() {}\n" + padding,
+    "apps/old/src/engine.test.ts": "test('case', () => {});\n" + padding,
+    "apps/old/src/public.ts": "export const kept = 1;\n" + padding,
+  };
+  const moved = (rename: (path: string) => string, edit = "") => {
+    const root = fixture(contents);
+    repo(root);
+    for (const [path, text] of Object.entries(contents)) {
+      rmSync(join(root, path));
+      write(root, rename(path), text + edit);
+    }
+    command(root, "add", "-A");
+    return rule(audit(root), "TST-03").map(item => item.evidence).join();
+  };
+  expect(moved(path => path.replace("old", "new"))).toBe("");
+  expect(moved(path => path.replace("old", "new"), "// edited\n")).toContain("engine.test.ts");
+  expect(moved(path => path.replace("old", "new").replace("game", "play"))).toContain("routes/game/+server.ts");
+  expect(moved(path => path.replace("old", "new").replace(".test.ts", ".ts"))).toContain("engine.test.ts");
+  expect(moved(path => path.replace("old", "new") + ".bak")).toContain("public.ts#kept");
 });
 
 test("PLT-01 distinguishes swallowed writes from propagated storage errors", () => {
